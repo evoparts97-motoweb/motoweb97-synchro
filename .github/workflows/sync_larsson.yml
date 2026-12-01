@@ -1,4 +1,4 @@
-# VERSION 1 du 01/12/2026
+# VERSION 2 du 01/12/2026 (serveur FTP : ftps.matthies.de)
 name: Synchro Larsson (stock + prix)
 
 on:
@@ -37,7 +37,7 @@ jobs:
 
       - name: Synchro
         env:
-          LARSSON_FTP_HOST: ftps.larsson-france.fr
+          LARSSON_FTP_HOST: ftps.matthies.de   # même serveur que ftps.larsson-france.fr (81.18.99.30), nom couvert par le certificat *.matthies.de
           LARSSON_FTP_USER: ${{ secrets.LARSSON_FTP_USER }}
           LARSSON_FTP_PASSWORD: ${{ secrets.LARSSON_FTP_PASSWORD }}
           SHOPIFY_SHOP: ${{ secrets.SHOPIFY_SHOP }}
