@@ -1,4 +1,4 @@
-# VERSION 2 du 04/12/2026 (liste complémentaire compacte, limite JSON Shopify 128 Ko)
+# VERSION 3 du 04/12/2026 (écriture fiche par fiche si l'opération groupée est refusée ; reprise possible)
 """Branche les fiches Larsson (SKU LAR-*) sur le sélecteur de motos MotoWeb97.
 
 Pour chaque fiche Larsson présente sur Shopify :
@@ -20,6 +20,7 @@ import sys
 import time
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from sync_sifam import Shopify, log
 
@@ -208,10 +209,41 @@ def main():
 
     mutation = '''mutation call($product: ProductUpdateInput!) { productUpdate(product: $product) { product { id } userErrors { field message } } }'''
     total_err = 0
-    for i in range(0, len(lignes), 20000):
-        statut, n, err, ex = envoyer_groupe(shop, mutation, lignes[i:i + 20000])
-        total_err += err
-        resume(f'- Envoi {i // 20000 + 1} : {statut}, {n} lignes traitées, {err} erreurs', *[f'  - {e}' for e in ex])
+    groupe_ok = True
+    try:
+        for i in range(0, len(lignes), 20000):
+            statut, n, err, ex = envoyer_groupe(shop, mutation, lignes[i:i + 20000])
+            total_err += err
+            resume(f'- Envoi groupé {i // 20000 + 1} : {statut}, {n} lignes traitées, {err} erreurs', *[f'  - {e}' for e in ex])
+    except RuntimeError as e:
+        if 'ACCESS_DENIED' not in str(e) and 'Access denied' not in str(e):
+            raise
+        groupe_ok = False
+        resume("- Opération groupée non autorisée pour l'application : écriture fiche par fiche (plus lent, reprise possible).")
+    if not groupe_ok:
+        compte = {'ok': 0, 'err': 0}
+        exemples = []
+        debut = time.time()
+
+        def une(ligne):
+            try:
+                ue = shop.gql(mutation, ligne)['productUpdate']['userErrors']
+            except Exception as e:  # on continue, la fiche sera reprise au prochain lancement
+                ue = [{'message': str(e)[:200]}]
+            if ue:
+                compte['err'] += 1
+                if len(exemples) < 5:
+                    exemples.append(json.dumps(ue, ensure_ascii=False)[:300])
+            else:
+                compte['ok'] += 1
+            n = compte['ok'] + compte['err']
+            if n % 2000 == 0:
+                log(f'{n}/{len(lignes)} fiches traitées ({int(time.time() - debut)} s)')
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(une, lignes))
+        total_err += compte['err']
+        resume(f"- Fiches mises à jour : {compte['ok']}, erreurs : {compte['err']}", *[f'  - {e}' for e in exemples])
     r = shop.gql('mutation($m: [MetafieldsSetInput!]!) { metafieldsSet(metafields: $m) { userErrors { message } } }',
                  {'m': [{'ownerId': shop_id, 'namespace': 'moto', 'key': 'extra', 'type': 'json', 'value': json.dumps(ext, ensure_ascii=False, separators=(',', ':'))}]})
     ue = r['metafieldsSet']['userErrors']

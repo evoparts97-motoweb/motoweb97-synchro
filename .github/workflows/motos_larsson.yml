@@ -1,4 +1,4 @@
-# VERSION 2 du 04/12/2026 (script dans .github/workflows)
+# VERSION 3 du 04/12/2026 (script dans .github/workflows, durée max 350 min)
 name: Motos sur les fiches Larsson (sélecteur)
 
 on:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   motos:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
