@@ -1,4 +1,4 @@
-# VERSION 1 du 01/12/2026
+# VERSION 2 du 05/12/2026 (prix d'achat = prix Larsson moins la remise du groupe)
 """Synchro Larsson -> MotoWeb97 (Shopify) : disponibilité + prix, une fois par jour (GitHub Actions).
 
 Source : fichier CSV Larsson mis à jour chaque jour sur leur serveur FTPS (accès fourni par Larsson France).
@@ -13,8 +13,11 @@ Règles (décisions Florent, 24/11 et 30/11/2026) :
   aucune étiquette France / Allemagne.
 - Stock 0, ou article absent du fichier : épuisé (plus de vente).
 - DF (produit arrêté) : fiche archivée (retirée du site).
-- Prix : quand le prix client HT Larsson (colonne G) change, le prix d'achat suit dans la même proportion
-  (même remise du groupe) ; coût de revient = ancien revient + écart d'achat x 1,095 (octroi de mer) ;
+- Prix : la colonne G est le prix de vente HT conseillé par Larsson, PAS le prix d'achat. Le prix d'achat de Florent
+  = G x (1 - remise de son groupe, colonne F) ; table des remises tirée de l'import (remises_larsson.json, 05/12/2026).
+  Quand G ou le groupe change : nouvel achat = G x (1 - remise du groupe) ; pour les articles « exceptions » (remise
+  propre à l'article) : achat suit G dans la même proportion ; groupe inconnu : prix non modifié, signalé.
+  Coût de revient = ancien revient + écart d'achat x 1,095 (octroi de mer) ;
   nouveau prix = grille B (comme SIFAM). Fiches « prix-manuel » : prix jamais modifiés.
 - Le statut brouillon / actif des fiches n'est jamais changé (sauf DF -> archivé).
 
@@ -93,17 +96,19 @@ def lire_csv(data):
     lignes = list(csv.reader(io.StringIO(texte), delimiter=sep))
     entete = [c.strip().lower() for c in lignes[0]]
     noms = {'ref': ('jjmnr', 'referenz', 'reference', 'référence', 'ref'), 'abc': ('abc',),
-            'prix': ('price_final', 'prix', 'preis', 'vk'), 'stock': ('fr_stock', 'stock', 'bestand')}
+            'prix': ('price_final', 'prix', 'preis', 'vk'), 'stock': ('fr_stock', 'stock', 'bestand'),
+            'groupe': ('agr', 'groupe', 'rabattgruppe')}
     pos = {}
     for k, alias in noms.items():
         for i, c in enumerate(entete):
             if c in alias:
                 pos[k] = i
                 break
-    if len(pos) == 4:
+    if len(pos) >= 4 and all(k in pos for k in ('ref', 'abc', 'prix', 'stock')):
         lignes = lignes[1:]
-    else:                                            # pas d'en-tête reconnu : positions du mail Larsson (C, B, G, I)
-        pos = {'ref': 2, 'abc': 1, 'prix': 6, 'stock': 8}
+        pos.setdefault('groupe', 5)
+    else:                                            # pas d'en-tête reconnu : positions du mail Larsson (C, B, F, G, I)
+        pos = {'ref': 2, 'abc': 1, 'prix': 6, 'stock': 8, 'groupe': 5}
         if not any(ch.isdigit() for ch in (lignes[0][pos['stock']] if len(lignes[0]) > 8 else '')):
             lignes = lignes[1:]
     out = {}
@@ -113,7 +118,8 @@ def lire_csv(data):
         ref = l[pos['ref']].strip().replace('.', '')
         if not ref:
             continue
-        out[ref] = dict(abc=l[pos['abc']].strip().upper(), prix=f2(l[pos['prix']]), stock=l[pos['stock']].strip() or '0')
+        out[ref] = dict(abc=l[pos['abc']].strip().upper(), prix=f2(l[pos['prix']]), stock=l[pos['stock']].strip() or '0',
+                        groupe=l[pos['groupe']].strip())
     return out
 
 
@@ -207,7 +213,13 @@ def passage():
     shop = Shopify()
     cat = catalogue(shop)
     log('Shopify :', len(cat), 'variantes Larsson')
-    etat = lire('etat_larsson.json', {})            # sku -> {g: prix client HT de référence, a: achat de référence}
+    etat = lire('etat_larsson.json', {})            # sku -> {g: prix Larsson HT de référence, a: achat de référence, f: groupe}
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'remises_larsson.json'), encoding='utf-8') as fr:
+        tab = json.load(fr)
+    REMISES, EXCEPTIONS = tab['remises'], set(tab['exceptions'])
+    REM_ARTICLE = tab.get('remises_article', {})      # remise propre à un article, vérifiée par Florent
+    BAISSES_OK = set(tab.get('baisses_validees', []))  # baisses > 30 % validées par Florent
+    inconnus = []
 
     dispo, delais, a_archiver, prix_par_produit, baisses = {}, {}, [], {}, []
     compte = dict(france=0, allemagne=0, epuise=0, absent=0, df=0, prix=0)
@@ -241,19 +253,36 @@ def passage():
         # ---- prix
         e = etat.get(sku)
         if l and l['prix'] > 0:
+            ref = sku[len(PREFIXE):]
             if e is None:
-                etat[sku] = e = {'g': l['prix'], 'a': v['achat']}
-            elif abs(l['prix'] - e['g']) >= 0.005 and TAG_MANUEL not in v['tags'] and v['cout'] and e.get('a'):
-                achat = round(e['a'] * l['prix'] / e['g'], 2)
-                revient = round(v['cout'] + (achat - e['a']) * (1 + OCTROI), 2)
-                prix = prix_grille_b(revient)
-                if prix < v['prix'] * (1 - BAISSE_MAX):
-                    baisses.append(f"{sku} : {v['prix']:.2f} -> {prix:.2f} € (prix Larsson {e['g']:.2f} -> {l['prix']:.2f} HT) — NON appliqué, à vérifier")
-                elif abs(prix - v['prix']) >= 0.005:
-                    prix_par_produit.setdefault(v['produit'], []).append(dict(id=v['id'], prix=prix, revient=revient, sku=sku, achat=achat, g=l['prix']))
-                    rapport.append(f"- {sku} : {v['prix']:.2f} -> {prix:.2f} € (prix Larsson {e['g']:.2f} -> {l['prix']:.2f} HT)")
-                    compte['prix'] += 1
-                    modif = True
+                etat[sku] = e = {'g': l['prix'], 'a': v['achat'], 'f': l['groupe']}
+            elif 'f' not in e and abs(l['prix'] - e['g']) < 0.005:
+                e['f'] = l['groupe']
+            chg_prix = abs(l['prix'] - e['g']) >= 0.005
+            chg_grp = 'f' in e and e['f'] != l['groupe']
+            if (chg_prix or chg_grp) and TAG_MANUEL not in v['tags'] and v['cout'] and e.get('a'):
+                if ref in REM_ARTICLE:
+                    achat = round(l['prix'] * (1 - REM_ARTICLE[ref]), 2)
+                elif ref in EXCEPTIONS:
+                    achat = round(e['a'] * l['prix'] / e['g'], 2)
+                elif l['groupe'] in REMISES:
+                    achat = round(l['prix'] * (1 - REMISES[l['groupe']]), 2)
+                else:
+                    achat = None
+                    inconnus.append(f"- {sku} : groupe de remise {l['groupe']} inconnu (prix Larsson {e['g']:.2f} -> {l['prix']:.2f} HT) — prix non modifié")
+                if achat is not None:
+                    revient = round(v['cout'] + (achat - e['a']) * (1 + OCTROI), 2)
+                    prix = prix_grille_b(revient)
+                    detail = f"achat {e['a']:.2f} -> {achat:.2f} HT, prix Larsson {e['g']:.2f} -> {l['prix']:.2f} HT, groupe {e.get('f', '?')} -> {l['groupe']}"
+                    if prix < v['prix'] * (1 - BAISSE_MAX) and ref not in BAISSES_OK:
+                        baisses.append(f"{sku} : {v['prix']:.2f} -> {prix:.2f} € ({detail}) — NON appliqué, à vérifier")
+                    elif abs(prix - v['prix']) >= 0.005:
+                        prix_par_produit.setdefault(v['produit'], []).append(dict(id=v['id'], prix=prix, revient=revient, sku=sku, achat=achat, g=l['prix'], f=l['groupe']))
+                        rapport.append(f"- {sku} : {v['prix']:.2f} -> {prix:.2f} € ({detail})")
+                        compte['prix'] += 1
+                        modif = True
+                    else:
+                        etat[sku] = {'g': l['prix'], 'a': achat, 'f': l['groupe']}
         touches += modif
 
     log('Écritures : disponibilité', sum(len(x) for x in dispo.values()), '— délais', len(delais), '— prix', compte['prix'],
@@ -270,7 +299,7 @@ def passage():
         if err == 0:
             for vs in prix_par_produit.values():
                 for x in vs:
-                    etat[x['sku']] = {'g': x['g'], 'a': x['achat']}
+                    etat[x['sku']] = {'g': x['g'], 'a': x['achat'], 'f': x['f']}
             ecrire('etat_larsson.json', etat)
 
     entete = ['## Synchro Larsson',
@@ -280,6 +309,9 @@ def passage():
               f"{compte['prix']} prix modifiés, {err} erreur(s), {round(time.time() - t0)} s."]
     if touches >= MAX_ECRITURES:
         entete.append(f'Limite de {MAX_ECRITURES} fiches modifiées atteinte : la suite au prochain passage.')
+    if inconnus:
+        entete.append(f'\n### {len(inconnus)} article(s) dont le groupe de remise est inconnu (prix non modifié)')
+        entete += inconnus[:100]
     if baisses:
         entete.append(f'\n### {len(baisses)} baisse(s) de prix de plus de {int(BAISSE_MAX * 100)} % bloquée(s)')
         entete += [f'- {b}' for b in baisses[:200]]
