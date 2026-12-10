@@ -52,7 +52,7 @@ FAUX_AMIS = {'pro', 'mm', 'je', 'material', 'original', 'roller', 'motor', 'filt
              'max', 'mini', 'maxi', 'basic', 'line', 'ultra', 'extra', 'plus', 'alu', 'carbon', 'inox', 'titan',
              'hydro', 'tech', 'flex', 'grip', 'mega', 'turbo', 'kombi', 'combi', 'duo', 'trio', 'quattro', 'start',
              'online', 'design', 'look', 'style', 'team', 'edition', 'limited', 'black', 'white', 'red', 'blue',
-             'adventure', 'enduro', 'cross', 'trial', 'scooter', 'quad', 'atv', 'utv', 'bike', 'moto', 'kart', 'ab',
+             'adventure', 'enduro', 'cross', 'trial', 'scooter', 'quad', 'atv', 'utv', 'bike', 'moto', 'kart', 'topcase', 'strom', 'vstrom', 'ab',
              'an', 'in', 'am', 'im', 'so', 'es', 'e', 'x', 'bis', 'vor', 'nach', 'unter', 'über', 'gut', 'neu', 'alle'}
 
 
@@ -76,6 +76,14 @@ def _norm(t):
     return unicodedata.normalize('NFC', t).strip()
 
 
+NEUTRES = set()            # complété à l'exécution : marques des fiches (vendor), noms relus par Claude/Florent
+
+
+def ajouter_neutres(mots):
+    NEUTRES.update(m.lower() for m in mots if m)
+    classe_mot.cache_clear()
+
+
 @lru_cache(maxsize=500000)
 def classe_mot(lw):
     """'fr', 'de' ou '' (neutre) pour un mot en minuscules."""
@@ -84,7 +92,7 @@ def classe_mot(lw):
     zde, zfr, zen = zipf_frequency(lw, 'de'), zipf_frequency(lw, 'fr'), zipf_frequency(lw, 'en')
     if zfr >= 2.0 and zfr - max(zde, zen) >= 0.8:
         return 'fr'
-    if lw in FAUX_AMIS or lw in MODELES:          # marque, modèle, terme technique ou mot trop ambigu : neutre
+    if lw in FAUX_AMIS or lw in MODELES or lw in NEUTRES:   # marque, modèle, terme technique, mot ambigu : neutre
         return ''
     if lw in MOTS_DE_COURTS:
         return 'de'
@@ -101,6 +109,8 @@ def mots_allemands(texte):
     de, fr = [], []
     for m in MOT.findall(texte):
         for w in m.split('-'):
+            if len(w) <= 4 and w.isupper() or (len(w) <= 6 and sum(ch.isupper() for ch in w[1:]) >= 2):
+                continue                     # sigle (VW, BVF, StVZO…) : neutre
             c = classe_mot(w.lower())
             if c == 'de':
                 de.append(w)
@@ -115,27 +125,33 @@ ETIQUETTE_DE = re.compile(r"^[\s\-·•*]*(material|farbe|maße|masse|inhalt|lä
                           r"stückzahl|zustand|oberfläche|anschluss|ausf|abmessungen|einbaulage|bauart|typ)\s*:", re.I)
 
 
-def est_allemand(texte):
+def statut(texte):
+    """'de' = phrase allemande (à traduire en entier) ; 'mixte' = phrase française contenant des mots allemands
+    (à corriger mot à mot) ; '' = rien d'allemand."""
     t = _norm(texte)
     if not MOT.search(t):
-        return False
+        return ''
     if ETIQUETTE_DE.search(t):
-        return True
+        return 'de'
     de, fr = mots_allemands(t)
     if not de:
         # aucun mot nettement allemand : on ne se fie à lingua que pour une vraie phrase
-        if len(t.split()) >= 4:
+        if len(t.split()) >= 4 and len(fr) <= 1:
             conf = {r.language: r.value for r in _DET.compute_language_confidence_values(t)}
-            return conf.get(Language.GERMAN, 0) >= 0.85 and len(fr) <= 1
-        return False
-    if len(fr) == 0:
-        return True
-    # mélange de mots allemands et français : la phrase entière tranche
-    conf = {r.language: r.value for r in _DET.compute_language_confidence_values(t)}
-    return conf.get(Language.GERMAN, 0) > conf.get(Language.FRENCH, 0)
+            if conf.get(Language.GERMAN, 0) >= 0.85:
+                return 'de'
+        return ''
+    if len(de) > len(fr):
+        return 'de'
+    return 'mixte'         # phrase française avec des mots allemands : on remplace les mots, pas la phrase
+
+
+def est_allemand(texte):
+    """Vrai s'il reste la moindre trace d'allemand (phrase ou mot)."""
+    return statut(texte) != ''
 
 
 if __name__ == '__main__':
     import sys
     for l in sys.stdin:
-        print(est_allemand(l), mots_allemands(l), l.rstrip())
+        print(repr(statut(l)), mots_allemands(l), l.rstrip())

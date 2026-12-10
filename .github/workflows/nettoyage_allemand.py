@@ -1,18 +1,22 @@
-# VERSION 1 du 10/12/2026 (aucune trace d'allemand sur les fiches produits MotoWeb97)
+# VERSION 2 du 10/12/2026 (phrases allemandes traduites en entier, mots allemands isolés traduits un par un)
 """Cherche l'allemand sur TOUTES les fiches produits (SIFAM, Larsson, autres) et le remplace par du français.
 
 Champs contrôlés : titre, description (y compris le tableau des motos compatibles), titre et description SEO,
-textes alternatifs des photos, noms et valeurs d'options, type de produit, métachamps texte affichés.
+textes alternatifs des photos, noms et valeurs d'options, type de produit, métachamps texte (hors tarif).
 
-Pour chaque ligne en allemand, dans l'ordre :
-  1. table de traductions relues (traductions_allemand.json, même dossier) — phrase exacte, puis « modèle »
-     où les nombres sont remplacés par {0}, {1}… (« Maße: 25 x 52 mm » et « Maße: 17 x 47 mm » = une seule entrée) ;
+Deux cas :
+  - phrase allemande (« Für Massivnieten ») : traduite en entier ;
+  - phrase française avec un mot allemand (« Kit carburateur Keyster Kurzsatz », tableau des motos
+    « FJR 1300 ABS Automatik ») : seul le mot est remplacé (Kurzsatz -> jeu réduit, Automatik -> automatique).
+Ordre des sources de traduction :
+  1. table relue (traductions_allemand.json, même dossier) : phrases exactes, « modèles » où les nombres sont
+     remplacés par {0}, {1}…, lignes à retirer, mots, noms à ne jamais traduire (modèles de motos, marques) ;
   2. traductions automatiques déjà faites (allemand/traductions_auto.json, gardées d'un passage à l'autre) ;
   3. traduction automatique allemand -> français (modèle Helsinki-NLP/opus-mt-de-fr, sur la machine GitHub),
      acceptée seulement si le résultat n'est plus de l'allemand, garde les mêmes nombres et a une longueur normale ;
-  4. sinon la ligne est RETIRÉE de la description (jamais d'allemand laissé en ligne).
-Tableau des motos compatibles : mots allemands remplacés un par un (Automatik -> automatique…), noms de modèles
-(Simson Schwalbe…) jamais touchés, aucun modèle retiré.
+  4. sinon la ligne (ou le mot) est RETIRÉ de la description : jamais d'allemand laissé en ligne.
+     Exceptions : un titre n'est jamais vidé, un modèle de moto n'est jamais retiré du tableau (signalés au rapport).
+Les marques des fiches (champ « marque ») ne sont jamais traduites.
 
 Modes (variable MODE) :
   rapport  : rien n'est écrit sur le site ; liste des textes allemands + propositions de traduction automatique
@@ -20,7 +24,7 @@ Modes (variable MODE) :
   corriger : écrit les fiches corrigées (sauvegarde de l'ancien texte en pièce jointe du passage), puis relit tout
              le catalogue et compte ce qui reste (doit être 0).
 Variables : SHOPIFY_SHOP, SHOPIFY_CLIENT_ID, SHOPIFY_CLIENT_SECRET, MODE, TRADUCTION_AUTO (1 = autorisée, défaut 1),
-            MAX_ECRITURES (défaut 20000).
+            MAX_ECRITURES (défaut 30000).
 """
 import gzip
 import html
@@ -35,12 +39,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 ICI = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ICI)
-from detecteur_allemand import est_allemand, mots_allemands, MODELES   # noqa: E402
-from sync_sifam import Shopify, log                                    # noqa: E402
+from detecteur_allemand import statut, mots_allemands, ajouter_neutres, MOT   # noqa: E402
+from sync_sifam import Shopify, log                                          # noqa: E402
 
 MODE = os.environ.get('MODE', 'rapport')
 TRAD_AUTO = os.environ.get('TRADUCTION_AUTO', '1') == '1'
-MAX_ECRITURES = int(os.environ.get('MAX_ECRITURES', '20000'))
+MAX_ECRITURES = int(os.environ.get('MAX_ECRITURES', '30000'))
 SORTIE = os.environ.get('DOSSIER_SORTIE', 'allemand')
 os.makedirs(SORTIE, exist_ok=True)
 
@@ -48,7 +52,9 @@ NOMBRE = re.compile(r'\d+(?:[.,]\d+)?')
 PUCE = re.compile(r'^([\s\-–·•*>]+)')
 BLOCS = {'p', 'div', 'li', 'ul', 'ol', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'td', 'th', 'tr', 'table', 'tbody', 'thead',
          'summary', 'details', 'dd', 'dt', 'dl', 'br', 'hr', 'section', 'blockquote', 'figcaption', 'img'}
-ETIQUETTES_SEULES = re.compile(r'^(attention|remarque|note|important|avertissement|conseil|info|remarques|nota|à noter)\s*:?\s*$', re.I)
+ETIQUETTES_SEULES = r'(?:attention|remarque|note|important|avertissement|conseil|info|remarques|nota|à noter)\s*:?'
+MF_TEXTE = ('single_line_text_field', 'multi_line_text_field')
+MF_IGNORES = ('tarif', 'global')        # tarif = interne, jamais affiché ; global = SEO (contrôlé à part)
 
 
 def resume(*lignes):
@@ -68,17 +74,13 @@ def lire_json(chemin, defaut):
         return defaut
 
 
-def ecrire_json(chemin, data, gz=False):
-    if gz:
-        with gzip.open(chemin, 'wt', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=0, sort_keys=True)
-    else:
-        with open(chemin, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
+def ecrire_json(chemin, data):
+    with open(chemin, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=not isinstance(data, list))
 
 
 def espaces(t):
-    return re.sub(r'\s+', ' ', t.replace('\xa0', ' ')).strip()
+    return re.sub(r'\s+', ' ', (t or '').replace('\xa0', ' ')).strip()
 
 
 def modele_de(t):
@@ -88,14 +90,20 @@ def modele_de(t):
     def rep(m):
         nums.append(m.group(0))
         return '{%d}' % (len(nums) - 1)
-    return NOMBRE.sub(rep, t), nums
+    return NOMBRE.sub(rep, t.replace('{', '(').replace('}', ')')), nums
+
+
+def separer_puce(t):
+    m = PUCE.match(t)
+    puce = m.group(1) if m else ''
+    return puce, t[len(puce):].strip()
 
 
 # ------------------------------------------------------------------ traductions
 class Traducteur:
-    def __init__(self):
+    def __init__(self, marques=()):
         table = lire_json(os.path.join(ICI, 'traductions_allemand.json'), {})
-        self.exact = dict(table.get('traductions', {}))
+        self.exact = {espaces(k): v for k, v in table.get('traductions', {}).items()}
         try:      # première table (05/12/2026)
             with gzip.open(os.path.join(ICI, 'traductions_larsson.json.gz'), 'rt', encoding='utf-8') as f:
                 for de, fr in json.load(f)['traductions'].items():
@@ -104,33 +112,37 @@ class Traducteur:
             pass
         self.modeles = {}
         for de, fr in table.get('modeles', {}).items():
-            if set(re.findall(r'\{\d+\}', de)) == set(re.findall(r'\{\d+\}', fr)):
-                self.modeles[de] = fr
-        self.retirer = set(table.get('a_retirer', []))
-        self.motos = {k.lower(): v for k, v in table.get('motos', {}).items()}       # mot allemand -> français
-        self.modeles_motos = {m.lower() for m in table.get('noms_de_modeles', [])} | MODELES
+            if set(re.findall(r'\{\d+\}', de)) >= set(re.findall(r'\{\d+\}', fr)):
+                self.modeles[espaces(de)] = fr
+        self.retirer = {espaces(x) for x in table.get('a_retirer', [])}
+        self.mots = {k.lower(): v for k, v in {**table.get('motos', {}), **table.get('mots', {})}.items()}
+        noms = set(table.get('noms', [])) | set(table.get('noms_de_modeles', []))
+        mots_marques = set()
+        for m in marques:
+            mots_marques.update(MOT.findall(m or ''))
+        ajouter_neutres(noms | mots_marques)
         self.auto = lire_json(os.path.join(SORTIE, 'traductions_auto.json'), {})     # cache des traductions automatiques
-        self.manque = Counter()            # textes allemands sans traduction relue
+        self.manque = Counter()            # phrases allemandes sans traduction relue (par modèle)
         self.exemple = {}
-        self.manque_motos = Counter()
-        self.exemple_motos = {}
+        self.manque_mots = Counter()       # mots allemands sans traduction relue
+        self.exemple_mots = {}
         self._mt = None
 
     # -- phrases
     def cherche(self, texte):
-        """Traduction relue (ou None). texte sans puce."""
+        """Traduction relue d'une phrase (sans puce), '' = à retirer, None = inconnue."""
         if texte in self.retirer:
             return ''
         if texte in self.exact:
             return self.exact[texte]
         m, nums = modele_de(texte)
+        if m in self.retirer:
+            return ''
         if m in self.modeles:
             try:
                 return self.modeles[m].format(*nums)
             except (IndexError, KeyError, ValueError):
                 return None
-        if m in self.retirer:
-            return ''
         return None
 
     def note_manque(self, texte, handle):
@@ -138,57 +150,75 @@ class Traducteur:
         self.manque[m] += 1
         self.exemple.setdefault(m, (texte, handle))
 
+    def note_mot(self, mot, contexte, handle):
+        self.manque_mots[mot] += 1
+        self.exemple_mots.setdefault(mot, (contexte[:200], handle))
+
+    # -- traduction automatique
     def mt(self, textes):
-        """Traduction automatique d'une liste de textes (sans doublons). Renvoie {texte: traduction validée ou ''}."""
-        a_faire = [t for t in dict.fromkeys(textes) if t not in self.auto]
-        if a_faire and TRAD_AUTO:
-            try:
-                self._mt_lots(a_faire)
-            except Exception as e:           # la traduction automatique n'est qu'une aide : on continue sans
-                log('Traduction automatique indisponible :', str(e)[:300])
-            ecrire_json(os.path.join(SORTIE, 'traductions_auto.json'), self.auto)
-        return {t: self.auto.get(t, '') for t in textes}
+        """Traduit automatiquement ce qui n'est pas encore dans le cache (self.auto).
+        Les textes longs sont traduits phrase par phrase (le modèle tronque au-delà de ~400 mots-unités)."""
+        a_faire = [t for t in dict.fromkeys(textes) if t and t not in self.auto]
+        if not (a_faire and TRAD_AUTO):
+            return
+        morceaux = {}
+        for t in a_faire:
+            morceaux[t] = [x for x in re.split(r'(?<=[.!?;])\s+(?=[A-ZÄÖÜ0-9•·\-])', t) if x.strip()] if len(t) > 250 else [t]
+        unites = [u for us in morceaux.values() for u in us if u not in self.auto]
+        try:
+            self._mt_lots(list(dict.fromkeys(unites)))
+        except Exception as e:           # la traduction automatique n'est qu'une aide : on continue sans
+            log('Traduction automatique indisponible :', str(e)[:300])
+        for t, us in morceaux.items():
+            if len(us) > 1 and all(self.auto.get(u) for u in us):
+                self.auto[t] = ' '.join(self.auto[u] for u in us)
+        ecrire_json(os.path.join(SORTIE, 'traductions_auto.json'), self.auto)
 
     def _mt_lots(self, a_faire):
-        if True:
-            if self._mt is None:
-                log('Chargement du modèle de traduction automatique…')
-                from transformers import MarianMTModel, MarianTokenizer
-                import torch
-                torch.set_num_threads(os.cpu_count() or 4)
-                nom = 'Helsinki-NLP/opus-mt-de-fr'
-                self._mt = (MarianTokenizer.from_pretrained(nom), MarianMTModel.from_pretrained(nom).eval(), torch)
-            tok, mod, torch = self._mt
-            debut = time.time()
-            a_faire.sort(key=len)
-            for i in range(0, len(a_faire), 32):
-                lot = a_faire[i:i + 32]
-                with torch.no_grad():
-                    enc = tok(lot, return_tensors='pt', padding=True, truncation=True, max_length=400)
-                    out = mod.generate(**enc, num_beams=4, max_new_tokens=512)
-                for src, o in zip(lot, tok.batch_decode(out, skip_special_tokens=True)):
-                    self.auto[src] = o.strip()
-                if (i // 32) % 50 == 0:
-                    log(f'traduction automatique : {i + len(lot)}/{len(a_faire)} ({int(time.time() - debut)} s)')
-                if (i // 32) % 200 == 199:
-                    ecrire_json(os.path.join(SORTIE, 'traductions_auto.json'), self.auto)
+        if self._mt is None:
+            log('Chargement du modèle de traduction automatique…')
+            from transformers import MarianMTModel, MarianTokenizer
+            import torch
+            torch.set_num_threads(os.cpu_count() or 4)
+            nom = 'Helsinki-NLP/opus-mt-de-fr'
+            self._mt = (MarianTokenizer.from_pretrained(nom), MarianMTModel.from_pretrained(nom).eval(), torch)
+        tok, mod, torch = self._mt
+        debut = time.time()
+        a_faire = sorted(a_faire, key=len)
+        for i in range(0, len(a_faire), 32):
+            lot = a_faire[i:i + 32]
+            with torch.no_grad():
+                enc = tok(lot, return_tensors='pt', padding=True, truncation=True, max_length=256)
+                out = mod.generate(**enc, num_beams=3, max_new_tokens=400)
+            for src, o in zip(lot, tok.batch_decode(out, skip_special_tokens=True)):
+                self.auto[src] = o.strip()
+            if (i // 32) % 25 == 0:
+                log(f'traduction automatique : {i + len(lot)}/{len(a_faire)} ({int(time.time() - debut)} s)')
+            if (i // 32) % 200 == 199:
+                ecrire_json(os.path.join(SORTIE, 'traductions_auto.json'), self.auto)
 
     @staticmethod
     def valide(src, fr):
-        """Traduction automatique acceptable ?"""
-        if not fr or est_allemand(fr):
+        """Traduction automatique d'une phrase acceptable ?"""
+        if not fr or statut(fr) == 'de':
             return False
         if not (0.35 <= len(fr) / max(len(src), 1) <= 3.0):
             return False
         if Counter(NOMBRE.findall(src.replace(',', '.'))) - Counter(NOMBRE.findall(fr.replace(',', '.'))):
             return False                                   # un nombre (cote, référence) a disparu ou changé
-        if re.search(r'(\b\w+\b)(\s+\1\b){3,}', fr):      # répétition anormale
+        if re.search(r'(\b\w+\b)(\W+\1\b){3,}', fr):      # répétition anormale
             return False
         return True
 
-    # -- motos (tableau de compatibilité)
-    def mot_moto(self, mot):
-        return self.motos.get(mot.lower())
+    def mot_fr(self, mot):
+        """Traduction d'un mot : table relue, sinon traduction automatique validée, sinon None."""
+        fr = self.mots.get(mot.lower())
+        if fr is not None:
+            return fr
+        a = self.auto.get('mot:' + mot)
+        if a and not statut(a) and len(a) <= 3 * len(mot) + 12 and '\n' not in a:
+            return a.rstrip('.').strip()
+        return None
 
 
 # ------------------------------------------------------------------ découpage du HTML
@@ -201,7 +231,7 @@ def nom_balise(tag):
 
 
 def segments(html_txt):
-    """Découpe la description en morceaux : ('tag', texte) ou ('run', [pièces], dans_compat).
+    """Découpe la description : ('tag', balise) ou ('run', [pièces], dans_tableau_motos).
     Un « run » = texte continu entre deux balises de bloc (les balises en ligne <strong>, <a>, <span>… en font partie)."""
     out, run, compat = [], [], 0
     for piece in JETON.split(html_txt or ''):
@@ -213,7 +243,7 @@ def segments(html_txt):
                 if run:
                     out.append(('run', run, compat > 0))
                     run = []
-                if nb == 'details' and 'mw-compat' in piece and not piece.startswith('</'):
+                if nb == 'details' and not piece.startswith('</') and 'mw-compat' in piece:
                     compat += 1
                 elif nb == 'details' and piece.startswith('</') and compat:
                     compat -= 1
@@ -231,80 +261,99 @@ def texte_de(run):
     return espaces(html.unescape(''.join(p for p in run if not p.startswith('<'))))
 
 
-def run_allemand(run, compat, modeles_motos):
-    """Le morceau contient-il de l'allemand ? Tableau des motos : le moindre mot allemand (hors noms de modèles)."""
-    txt = texte_de(run)
-    if not txt:
-        return False
-    if compat:
-        return any(w.lower() not in modeles_motos for w in mots_allemands(txt)[0])
-    return est_allemand(txt)
+def remplacer_mot(texte, mot, fr):
+    nouveau = re.sub(r'(?<![\wÀ-ÿ])' + re.escape(mot) + r'(?![\wÀ-ÿ])', fr, texte)
+    return re.sub(r'\s{2,}', ' ', nouveau) if not fr else nouveau
 
 
-# ------------------------------------------------------------------ correction d'un texte
+# ------------------------------------------------------------------ correction
 class Correcteur:
     def __init__(self, trad):
         self.t = trad
         self.stats = Counter()
 
+    def mots(self, texte, handle, phase, peut_retirer):
+        """Remplace les mots allemands d'un texte français. Renvoie le texte (inchangé en phase collecte)."""
+        de, _ = mots_allemands(texte)
+        if not de:
+            return texte
+        nouveau = texte
+        for mot in dict.fromkeys(de):
+            fr = self.t.mot_fr(mot) if phase == 'ecrire' else self.t.mots.get(mot.lower())
+            if fr is None:
+                if phase == 'collecte':
+                    self.t.note_mot(mot, texte, handle)
+                    continue
+                if not peut_retirer:
+                    self.stats['mot non traduit (gardé)'] += 1
+                    continue
+                fr = ''
+                self.stats['mot retiré'] += 1
+            else:
+                self.stats['mot traduit'] += 1
+            nouveau = remplacer_mot(nouveau, mot, fr)
+        return nouveau
+
     def phrase(self, texte, handle, phase):
-        """phase 'collecte' : note ce qui manque ; phase 'ecrire' : renvoie la traduction (ou '' = retirer)."""
-        m = PUCE.match(texte)
-        puce = m.group(1) if m else ''
-        coeur = texte[len(puce):].strip()
+        """Phrase allemande -> français ('' = retirer). Phase collecte : None si inconnue (notée)."""
+        puce, coeur = separer_puce(texte)
         if not coeur:
             return texte
         fr = self.t.cherche(coeur)
         if fr is None:
             fr = self.t.cherche(texte)
+            if fr is not None:
+                puce = ''              # la traduction de la ligne complète contient déjà sa puce
         if fr is not None:
-            self.stats['table'] += 1
-            return (puce + fr) if fr else ''
-        if phase == 'collecte':
+            self.stats['phrase traduite (table)'] += 1
+        elif phase == 'collecte':
             self.t.note_manque(coeur, handle)
             return None
-        auto = self.t.auto.get(coeur)
-        if auto and Traducteur.valide(coeur, auto):
-            self.stats['auto'] += 1
-            return puce + auto
-        self.stats['retire'] += 1
-        return ''
+        else:
+            auto = self.t.auto.get(coeur)
+            if auto and Traducteur.valide(coeur, auto):
+                fr = auto
+                self.stats['phrase traduite (auto)'] += 1
+            else:
+                self.stats['phrase retirée'] += 1
+                return ''
+        if fr and statut(fr):          # un mot allemand resté dans la traduction
+            fr = self.mots(fr, handle, phase, peut_retirer=True)
+        return (puce + fr) if fr else ''
 
-    def motos(self, texte, handle, phase):
-        """Remplace les mots allemands d'un texte du tableau de compatibilité. Renvoie le texte corrigé."""
-        nouveau = texte
-        de, _ = mots_allemands(texte)
-        for mot in dict.fromkeys(de):
-            if mot.lower() in self.t.modeles_motos:
-                continue
-            fr = self.t.mot_moto(mot)
-            if fr is None and phase == 'ecrire':
-                a = self.t.auto.get('moto:' + mot)
-                if a and not est_allemand(a) and len(a) <= 3 * len(mot) + 10:
-                    fr = a
+    def ligne(self, texte, handle, phase, vide_permis=False):
+        """Titre, SEO, texte alternatif, option… Renvoie (nouveau texte, changé)."""
+        t = espaces(texte)
+        st = statut(t) if t else ''
+        if not st:
+            return texte, False
+        if st == 'de':
+            fr = self.phrase(t, handle, phase)
             if fr is None:
-                if phase == 'collecte':
-                    self.t.manque_motos[mot] += 1
-                    self.t.exemple_motos.setdefault(mot, (texte[:160], handle))
-                continue
-            nouveau = re.sub(r'(?<![\wÀ-ÿ])' + re.escape(mot) + r'(?![\wÀ-ÿ])', fr, nouveau)
-        return nouveau
+                return texte, False
+            if not fr and not vide_permis:     # un titre n'est jamais vidé : on retire seulement les mots allemands
+                fr = self.mots(t, handle, phase, peut_retirer=True)
+        else:
+            fr = self.mots(t, handle, phase, peut_retirer=True)
+        fr = espaces(fr)
+        return fr, fr != t
 
     def description(self, body, handle, phase):
-        segs = segments(body)
         sortie, change = [], False
-        for s in segs:
+        for s in segments(body):
             if s[0] == 'tag':
                 sortie.append(s[1])
                 continue
             _, run, compat = s
             txt = texte_de(run)
-            if not run_allemand(run, compat, self.t.modeles_motos):
+            st = statut(txt) if txt else ''
+            if not st:
                 sortie.append(''.join(run))
                 continue
             change = True
-            if compat:     # tableau des motos : mot à mot, pièce par pièce (on garde les <span data-m>)
-                pieces = [p if p.startswith('<') else html.escape(self.motos(html.unescape(p), handle, phase), quote=False)
+            if compat or st == 'mixte':   # mot à mot, pièce par pièce (on garde <strong>, <span data-m>…)
+                pieces = [p if p.startswith('<') else
+                          html.escape(self.mots(html.unescape(p), handle, phase, peut_retirer=not compat), quote=False)
                           for p in run]
                 sortie.append(''.join(pieces))
                 continue
@@ -318,27 +367,16 @@ class Correcteur:
         nouveau = ''.join(sortie)
         # blocs devenus vides, étiquettes seules (« Attention : » sans suite)
         for _ in range(3):
-            nouveau = re.sub(r'<(p|li|h[1-6]|div|dd|dt)\b[^>]*>(\s|<br\s*/?>|&nbsp;)*</\1>', '', nouveau)
+            nouveau = re.sub(r'<(p|li|h[1-6]|div|dd|dt)\b[^>]*>(\s|<br\s*/?>|&nbsp;|[-–·•*:])*</\1>', '', nouveau)
             nouveau = re.sub(r'<(ul|ol|dl)\b[^>]*>\s*</\1>', '', nouveau)
-        nouveau = re.sub(r'<p>\s*(?:' + ETIQUETTES_SEULES.pattern[1:-1] + r')\s*</p>(?=\s*(<h[1-6]|$))', '', nouveau, flags=re.I)
+        nouveau = re.sub(r'<p>\s*' + ETIQUETTES_SEULES + r'\s*</p>(?=\s*(<h[1-6]|$))', '', nouveau, flags=re.I)
         return nouveau, nouveau != body
-
-    def ligne(self, texte, handle, phase, peut_retirer=False):
-        """Titre, SEO, alt, option… : traduit si allemand. Renvoie (nouveau, changé)."""
-        if not texte or not est_allemand(espaces(texte)):
-            return texte, False
-        fr = self.phrase(espaces(texte), handle, phase)
-        if fr is None:
-            return texte, False
-        if fr == '' and not peut_retirer:
-            return texte, False          # titre : jamais vidé (signalé dans le rapport)
-        return fr, True
 
 
 # ------------------------------------------------------------------ catalogue
 def exporter(shop):
     q = '''{ products { edges { node {
-          id handle title status productType descriptionHtml
+          id handle title vendor status productType descriptionHtml
           seo { title description }
           options { id name optionValues { id name } }
           media { edges { node { ... on MediaImage { id alt } } } }
@@ -378,50 +416,41 @@ def exporter(shop):
     return produits
 
 
-MF_TEXTE = ('single_line_text_field', 'multi_line_text_field', 'rich_text_field')
-MF_IGNORES = ('tarif', 'global')        # tarif = interne, jamais affiché ; global = SEO (contrôlé à part)
-
-
 def analyser(produits, cor, phase):
-    """Renvoie {pid: modifications} et la liste des constats (texte allemand trouvé)."""
-    modifs, constats = {}, Counter()
-    exemples = defaultdict(list)
+    """Renvoie ({pid: modifications}, constats par champ, exemples)."""
+    modifs, constats, exemples = {}, Counter(), defaultdict(list)
+
+    def constat(champ, h):
+        constats[champ] += 1
+        if len(exemples[champ]) < 40:
+            exemples[champ].append(h)
+
     for pid, p in produits.items():
-        h = p['handle']
-        m = {}
-        t, c = cor.ligne(p.get('title') or '', h, phase)
-        if est_allemand(espaces(p.get('title') or '')):
-            constats['titre'] += 1
-            exemples['titre'].append(h)
-        if c:
-            m['title'] = t
+        h, m = p['handle'], {}
+        for champ, cle in (('titre', 'title'), ('type de produit', 'productType')):
+            if statut(espaces(p.get(cle))):
+                constat(champ, h)
+            t, c = cor.ligne(p.get(cle) or '', h, phase)
+            if c:
+                m[cle] = t
         body = p.get('descriptionHtml') or ''
         nb, c = cor.description(body, h, phase)
-        if c or (phase == 'collecte' and any(s[0] == 'run' and run_allemand(s[1], s[2], cor.t.modeles_motos) for s in segments(body))):
-            constats['description'] += 1
-            exemples['description'].append(h)
+        if c or (phase == 'collecte' and any(s[0] == 'run' and statut(texte_de(s[1])) for s in segments(body))):
+            constat('description', h)
         if c:
             m['descriptionHtml'] = nb
         seo = p.get('seo') or {}
+        if statut(espaces(seo.get('title'))) or statut(espaces(seo.get('description'))):
+            constat('SEO', h)
         st, c1 = cor.ligne(seo.get('title') or '', h, phase)
-        sd, c2 = cor.ligne(seo.get('description') or '', h, phase, peut_retirer=True)
-        if est_allemand(espaces(seo.get('title') or '')) or est_allemand(espaces(seo.get('description') or '')):
-            constats['seo'] += 1
-            exemples['seo'].append(h)
+        sd, c2 = cor.ligne(seo.get('description') or '', h, phase, vide_permis=True)
         if c1 or c2:
             m['seo'] = {**({'title': st} if c1 else {}), **({'description': sd} if c2 else {})}
-        pt, c = cor.ligne(p.get('productType') or '', h, phase)
-        if est_allemand(espaces(p.get('productType') or '')):
-            constats['type de produit'] += 1
-            exemples['type de produit'].append(h)
-        if c:
-            m['productType'] = pt
         alts = []
         for med in p.get('media', []):
-            a, c = cor.ligne(med.get('alt') or '', h, phase, peut_retirer=True)
-            if est_allemand(espaces(med.get('alt') or '')):
-                constats['photo (texte alternatif)'] += 1
-                exemples['photo (texte alternatif)'].append(h)
+            if statut(espaces(med.get('alt'))):
+                constat('photo (texte alternatif)', h)
+            a, c = cor.ligne(med.get('alt') or '', h, phase, vide_permis=True)
             if c:
                 alts.append({'id': med['id'], 'alt': a})
         if alts:
@@ -430,18 +459,14 @@ def analyser(produits, cor, phase):
         for o in p.get('options') or []:
             if o['name'] == 'Title':
                 continue
+            if statut(espaces(o['name'])) or any(statut(espaces(v['name'])) for v in o.get('optionValues') or []):
+                constat('option', h)
             n, c = cor.ligne(o['name'], h, phase)
             vals = []
             for v in o.get('optionValues') or []:
                 vn, cv = cor.ligne(v['name'], h, phase)
-                if est_allemand(espaces(v['name'])):
-                    constats['option'] += 1
-                    exemples['option'].append(h)
                 if cv:
                     vals.append({'id': v['id'], 'name': vn})
-            if est_allemand(espaces(o['name'])):
-                constats['option'] += 1
-                exemples['option'].append(h)
             if c or vals:
                 opts.append({'id': o['id'], 'name': n if c else None, 'valeurs': vals})
         if opts:
@@ -451,20 +476,64 @@ def analyser(produits, cor, phase):
             if mf['namespace'] in MF_IGNORES or mf['type'] not in MF_TEXTE:
                 continue
             val = mf.get('value') or ''
-            if mf['type'] == 'rich_text_field':
-                continue          # aucun en service sur la boutique ; signalé seulement
-            if est_allemand(espaces(val)):
-                constats[f"métachamp {mf['namespace']}.{mf['key']}"] += 1
-                exemples[f"métachamp {mf['namespace']}.{mf['key']}"].append(h)
-                if mf['type'] == 'single_line_text_field':
-                    v2, c = cor.ligne(val, h, phase, peut_retirer=False)
-                    if c:
-                        mfs.append({'ownerId': pid, 'namespace': mf['namespace'], 'key': mf['key'], 'type': mf['type'], 'value': v2})
+            if statut(espaces(val)):
+                constat(f"métachamp {mf['namespace']}.{mf['key']}", h)
+                v2, c = cor.ligne(val, h, phase)
+                if c and v2:
+                    mfs.append({'ownerId': pid, 'namespace': mf['namespace'], 'key': mf['key'], 'type': mf['type'], 'value': v2})
         if mfs:
             m['metafields'] = mfs
         if m:
             modifs[pid] = m
     return modifs, constats, exemples
+
+
+def phrases_inconnues(produits, trad):
+    """Toutes les phrases allemandes exactes (hors tableau des motos) sans traduction relue, et tous les mots allemands
+    isolés sans traduction relue : ce qu'il faut confier à la traduction automatique."""
+    phrases, mots = [], []
+    for p in produits.values():
+        textes = [p.get('title'), p.get('productType'), (p.get('seo') or {}).get('title'), (p.get('seo') or {}).get('description')]
+        textes += [m.get('alt') for m in p.get('media', [])]
+        for o in p.get('options') or []:
+            textes.append(o['name'])
+            textes += [v['name'] for v in o.get('optionValues') or []]
+        textes += [mf.get('value') for mf in p.get('metafields', []) if mf['namespace'] not in MF_IGNORES and mf['type'] in MF_TEXTE]
+        compat = []
+        for s in segments(p.get('descriptionHtml') or ''):
+            if s[0] == 'run':
+                (compat if s[2] else textes).append(texte_de(s[1]))
+        for t in textes:
+            t = espaces(t)
+            st = statut(t) if t else ''
+            if st == 'de':
+                _, coeur = separer_puce(t)
+                if coeur and trad.cherche(coeur) is None and trad.cherche(t) is None:
+                    phrases.append(coeur)
+            elif st == 'mixte':
+                mots += [w for w in mots_allemands(t)[0] if w.lower() not in trad.mots]
+        for t in compat:
+            mots += [w for w in mots_allemands(t)[0] if w.lower() not in trad.mots]
+    return list(dict.fromkeys(phrases)), list(dict.fromkeys(mots))
+
+
+def traduire_auto(trad, phrases, mots):
+    trad.mt(phrases + [m for m in mots if 'mot:' + m not in trad.auto])
+    for m in mots:
+        if 'mot:' + m not in trad.auto:
+            trad.auto['mot:' + m] = trad.auto.get(m, '')
+    # les phrases traduites gardent parfois un mot allemand : on les traduit aussi
+    restes = []
+    for p in phrases:
+        a = trad.auto.get(p, '')
+        if a and statut(a) == 'mixte':
+            restes += [w for w in mots_allemands(a)[0] if w.lower() not in trad.mots and 'mot:' + w not in trad.auto]
+    if restes:
+        restes = list(dict.fromkeys(restes))
+        trad.mt(restes)
+        for m in restes:
+            trad.auto['mot:' + m] = trad.auto.get(m, '')
+    ecrire_json(os.path.join(SORTIE, 'traductions_auto.json'), trad.auto)
 
 
 # ------------------------------------------------------------------ écriture
@@ -478,6 +547,7 @@ M_MF = 'mutation($m: [MetafieldsSetInput!]!) { metafieldsSet(metafields: $m) { u
 
 def ecrire(shop, modifs):
     compte = Counter()
+    debut = time.time()
 
     def une(item):
         pid, m = item
@@ -506,7 +576,7 @@ def ecrire(shop, modifs):
             compte['ok'] += 1
         n = compte['ok'] + compte['erreur']
         if n % 500 == 0:
-            log(f'{n}/{len(modifs)} fiches écrites')
+            log(f'{n}/{len(modifs)} fiches écrites ({int(time.time() - debut)} s)')
 
     with ThreadPoolExecutor(4) as ex:
         list(ex.map(une, list(modifs.items())[:MAX_ECRITURES]))
@@ -518,8 +588,8 @@ def sauvegarder(produits, modifs):
     with gzip.open(chemin, 'wt', encoding='utf-8') as f:
         for pid in modifs:
             p = produits[pid]
-            f.write(json.dumps({k: p.get(k) for k in ('id', 'handle', 'title', 'descriptionHtml', 'seo', 'productType', 'media', 'options')},
-                               ensure_ascii=False) + '\n')
+            f.write(json.dumps({k: p.get(k) for k in ('id', 'handle', 'title', 'descriptionHtml', 'seo', 'productType', 'media',
+                                                      'options', 'metafields')}, ensure_ascii=False) + '\n')
     return chemin
 
 
@@ -529,8 +599,7 @@ def tableau_constats(titre, constats, exemples, total):
     if not constats:
         lignes.append('**Aucun texte allemand trouvé.**')
     for champ, n in constats.most_common():
-        ex = ', '.join(dict.fromkeys(exemples[champ]))
-        lignes.append(f'- {champ} : {n} — ex. {ex[:300]}')
+        lignes.append(f"- {champ} : {n} fiche(s) — ex. {', '.join(exemples[champ][:8])}")
     return lignes
 
 
@@ -539,87 +608,57 @@ def main():
     shop = Shopify()
     produits = exporter(shop)
     log(f'{len(produits)} fiches exportées ({int(time.time() - t0)} s)')
-    trad = Traducteur()
+    marques = {p.get('vendor') for p in produits.values()}
+    trad = Traducteur(marques)
+
+    # 1. état des lieux : ce qui est allemand et n'a pas de traduction relue
     cor = Correcteur(trad)
-
-    # 1. collecte : ce qui est allemand et n'a pas de traduction relue
     _, constats, exemples = analyser(produits, cor, 'collecte')
-    resume('## Allemand sur les fiches produits', f"Mode : **{MODE}**", *tableau_constats('Avant correction', constats, exemples, len(produits)),
-           f'Textes allemands sans traduction relue : {len(trad.manque)} différents ; mots allemands dans les tableaux de motos : {len(trad.manque_motos)}.')
+    resume('## Allemand sur les fiches produits', f'Mode : **{MODE}**',
+           *tableau_constats('Avant correction', constats, exemples, len(produits)),
+           f'Phrases allemandes sans traduction relue : {len(trad.manque)} différentes ; '
+           f'mots allemands isolés sans traduction relue : {len(trad.manque_mots)}.')
 
-    # 2. propositions de traduction automatique (pour relecture) : un exemple réel par modèle + mots des tableaux motos
-    textes = list(trad.manque)
-    mots = list(trad.manque_motos)
-    if TRAD_AUTO and (textes or mots):
-        trad.mt([trad.exemple[m][0] for m in textes] + mots)
-        for m in mots:
-            trad.auto['moto:' + m] = trad.auto.get(m, '')
-        ecrire_json(os.path.join(SORTIE, 'traductions_auto.json'), trad.auto)
-    a_relire = []
-    for m in textes:
-        src, handle = trad.exemple[m]
-        a_relire.append({'modele': m, 'exemple': src, 'fiche': handle, 'nb': trad.manque[m],
-                         'auto': trad.auto.get(src, ''), 'auto_ok': Traducteur.valide(src, trad.auto.get(src, ''))})
-    a_relire.sort(key=lambda x: -x['nb'])
-    ecrire_json(os.path.join(SORTIE, 'a_relire.json'), a_relire)
-    ecrire_json(os.path.join(SORTIE, 'a_relire_motos.json'),
-                sorted([{'mot': m, 'nb': n, 'exemple': trad.exemple_motos[m][0], 'fiche': trad.exemple_motos[m][1],
-                         'auto': trad.auto.get('moto:' + m, '')} for m, n in trad.manque_motos.items()], key=lambda x: -x['nb']))
+    # 2. propositions de traduction automatique pour relecture (un exemple réel par phrase-modèle, chaque mot)
+    ex_phrases = [trad.exemple[m][0] for m in trad.manque]
+    ex_mots = list(trad.manque_mots)
+    if TRAD_AUTO and (ex_phrases or ex_mots):
+        traduire_auto(trad, ex_phrases, ex_mots)
+    ecrire_json(os.path.join(SORTIE, 'a_relire.json'), sorted(
+        [{'modele': m, 'exemple': trad.exemple[m][0], 'fiche': trad.exemple[m][1], 'nb': n,
+          'auto': trad.auto.get(trad.exemple[m][0], ''), 'auto_ok': Traducteur.valide(trad.exemple[m][0], trad.auto.get(trad.exemple[m][0], ''))}
+         for m, n in trad.manque.items()], key=lambda x: -x['nb']))
+    ecrire_json(os.path.join(SORTIE, 'a_relire_mots.json'), sorted(
+        [{'mot': w, 'nb': n, 'contexte': trad.exemple_mots[w][0], 'fiche': trad.exemple_mots[w][1], 'auto': trad.auto.get('mot:' + w, '')}
+         for w, n in trad.manque_mots.items()], key=lambda x: -x['nb']))
 
     if MODE != 'corriger':
-        resume('', f'Propositions à relire : allemand/a_relire.json ({len(a_relire)}) et allemand/a_relire_motos.json ({len(mots)}).',
+        resume('', f'Propositions à relire : allemand/a_relire.json ({len(trad.manque)}) et allemand/a_relire_mots.json ({len(trad.manque_mots)}).',
                "**Rapport seulement : rien n'a été modifié sur le site.**", f'Durée : {int(time.time() - t0)} s.')
         return 0
 
-    # 3. correction : traduction automatique de toutes les phrases exactes sans traduction relue, puis écriture
-    exactes = collecter_exactes(produits, trad)
-    if TRAD_AUTO and exactes:
-        trad.mt(exactes)
+    # 3. correction : traduction automatique de toutes les phrases et mots encore inconnus, puis écriture
+    phrases, mots = phrases_inconnues(produits, trad)
+    if TRAD_AUTO and (phrases or mots):
+        traduire_auto(trad, phrases, mots)
     cor3 = Correcteur(trad)
     modifs, _, _ = analyser(produits, cor3, 'ecrire')
-    resume(f'Fiches à corriger : {len(modifs)} — lignes : {cor3.stats["table"]} traduites (table relue), '
-           f'{cor3.stats["auto"]} traduites automatiquement, {cor3.stats["retire"]} retirées (pas de traduction sûre).')
+    resume(f'Fiches à corriger : {len(modifs)}.', *[f'- {k} : {v}' for k, v in cor3.stats.most_common()])
     if modifs:
         chemin = sauvegarder(produits, modifs)
-        resume(f'Sauvegarde des textes d\'origine : {chemin} (pièce jointe du passage).')
+        resume(f"Sauvegarde des textes d'origine : {os.path.basename(chemin)} (pièce jointe du passage, 90 jours).")
         compte = ecrire(shop, modifs)
         resume(f"Écriture : {compte['ok']} fiches corrigées, {compte['erreur']} erreur(s).")
 
-    # 4. contrôle : on relit tout le catalogue
+    # 4. contrôle : on relit tout le catalogue, sans aucune table (le moindre mot allemand compte)
     time.sleep(30)
     produits2 = exporter(shop)
-    trad_vide = Traducteur()
-    _, reste, ex2 = analyser(produits2, Correcteur(trad_vide), 'collecte')
+    trad2 = Traducteur(marques)
+    _, reste, ex2 = analyser(produits2, Correcteur(trad2), 'collecte')
     resume('', *tableau_constats('Contrôle après correction', reste, ex2, len(produits2)), f'Durée : {int(time.time() - t0)} s.')
     ecrire_json(os.path.join(SORTIE, 'controle.json'), {'date': time.strftime('%Y-%m-%d %H:%M'), 'fiches': len(produits2),
-                                                       'reste': dict(reste), 'exemples': {k: v[:50] for k, v in ex2.items()}})
+                                                       'reste': dict(reste), 'exemples': {k: v for k, v in ex2.items()}})
     return 0 if not reste else 2
-
-
-def collecter_exactes(produits, trad):
-    """Toutes les phrases allemandes exactes (hors tableau des motos) qui n'ont pas de traduction relue."""
-    out = []
-    for p in produits.values():
-        textes = [p.get('title') or '', (p.get('seo') or {}).get('title') or '', (p.get('seo') or {}).get('description') or '',
-                  p.get('productType') or ''] + [m.get('alt') or '' for m in p.get('media', [])]
-        for o in p.get('options') or []:
-            textes.append(o['name'])
-            textes += [v['name'] for v in o.get('optionValues') or []]
-        for mf in p.get('metafields', []):
-            if mf['namespace'] not in MF_IGNORES and mf['type'] == 'single_line_text_field':
-                textes.append(mf.get('value') or '')
-        for s in segments(p.get('descriptionHtml') or ''):
-            if s[0] == 'run' and not s[2]:
-                textes.append(texte_de(s[1]))
-        for t in textes:
-            t = espaces(t)
-            if not t or not est_allemand(t):
-                continue
-            m = PUCE.match(t)
-            coeur = t[len(m.group(1)):].strip() if m else t
-            if coeur and trad.cherche(coeur) is None and trad.cherche(t) is None:
-                out.append(coeur)
-    return list(dict.fromkeys(out))
 
 
 if __name__ == '__main__':
