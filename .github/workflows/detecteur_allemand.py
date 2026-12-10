@@ -101,6 +101,10 @@ def classe_mot(lw):
     if max(zde, zfr, zen) < 1.0 and len(lw) >= 5:   # mot inconnu : mot composé allemand ?
         if re.search('[äöüß]', lw) or SUFFIXES_DE.search(lw) or DEBUTS_DE.search(lw) or 'sch' in lw:
             return 'de'
+        if len(lw) >= 7:                              # sinon on demande à lingua (fiable sur les mots composés)
+            conf = {r.language: r.value for r in _DET.compute_language_confidence_values(lw)}
+            if conf.get(Language.GERMAN, 0) >= 0.6:
+                return 'de'
     return ''
 
 
@@ -135,12 +139,7 @@ def statut(texte):
         return 'de'
     de, fr = mots_allemands(t)
     if not de:
-        # aucun mot nettement allemand : on ne se fie à lingua que pour une vraie phrase
-        if len(t.split()) >= 4 and len(fr) <= 1:
-            conf = {r.language: r.value for r in _DET.compute_language_confidence_values(t)}
-            if conf.get(Language.GERMAN, 0) >= 0.85:
-                return 'de'
-        return ''
+        return ''        # aucun mot allemand reconnu (noms, références, mots français) : rien à traduire ni à retirer
     if len(de) > len(fr):
         return 'de'
     return 'mixte'         # phrase française avec des mots allemands : on remplace les mots, pas la phrase

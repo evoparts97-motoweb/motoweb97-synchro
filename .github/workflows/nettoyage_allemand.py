@@ -1,4 +1,4 @@
-# VERSION 2 du 10/12/2026 (phrases allemandes traduites en entier, mots allemands isolés traduits un par un)
+# VERSION 3 du 10/12/2026 (table relue par Claude : 1998 phrases, 529 mots, expressions, noms protégés)
 """Cherche l'allemand sur TOUTES les fiches produits (SIFAM, Larsson, autres) et le remplace par du français.
 
 Champs contrôlés : titre, description (y compris le tableau des motos compatibles), titre et description SEO,
@@ -12,10 +12,12 @@ Ordre des sources de traduction :
   1. table relue (traductions_allemand.json, même dossier) : phrases exactes, « modèles » où les nombres sont
      remplacés par {0}, {1}…, lignes à retirer, mots, noms à ne jamais traduire (modèles de motos, marques) ;
   2. traductions automatiques déjà faites (allemand/traductions_auto.json, gardées d'un passage à l'autre) ;
-  3. traduction automatique allemand -> français (modèle Helsinki-NLP/opus-mt-de-fr, sur la machine GitHub),
-     acceptée seulement si le résultat n'est plus de l'allemand, garde les mêmes nombres et a une longueur normale ;
+  3. phrases seulement : traduction automatique allemand -> français (modèle Helsinki-NLP/opus-mt-de-fr, sur la machine
+     GitHub), acceptée seulement si le résultat n'est plus de l'allemand, garde les mêmes nombres et a une longueur normale
+     (jamais pour un mot isolé : hors contexte, trop de contresens) ;
   4. sinon la ligne (ou le mot) est RETIRÉ de la description : jamais d'allemand laissé en ligne.
-     Exceptions : un titre n'est jamais vidé, un modèle de moto n'est jamais retiré du tableau (signalés au rapport).
+     Exceptions : un titre n'est jamais vidé (seul le mot allemand est retiré) ; dans le tableau des motos compatibles,
+     un mot inconnu est gardé (on ne supprime pas un modèle de moto) et signalé au rapport pour être ajouté à la table.
 Les marques des fiches (champ « marque ») ne sont jamais traduites.
 
 Modes (variable MODE) :
@@ -116,6 +118,7 @@ class Traducteur:
                 self.modeles[espaces(de)] = fr
         self.retirer = {espaces(x) for x in table.get('a_retirer', [])}
         self.mots = {k.lower(): v for k, v in {**table.get('motos', {}), **table.get('mots', {})}.items()}
+        self.expressions = sorted(table.get('expressions', {}).items(), key=lambda kv: -len(kv[0]))   # les plus longues d'abord
         noms = set(table.get('noms', [])) | set(table.get('noms_de_modeles', []))
         mots_marques = set()
         for m in marques:
@@ -211,14 +214,9 @@ class Traducteur:
         return True
 
     def mot_fr(self, mot):
-        """Traduction d'un mot : table relue, sinon traduction automatique validée, sinon None."""
-        fr = self.mots.get(mot.lower())
-        if fr is not None:
-            return fr
-        a = self.auto.get('mot:' + mot)
-        if a and not statut(a) and len(a) <= 3 * len(mot) + 12 and '\n' not in a:
-            return a.rstrip('.').strip()
-        return None
+        """Traduction d'un mot isolé : table relue uniquement (la traduction automatique d'un mot seul, hors contexte,
+        donne trop de contresens : « Speichenrad » -> « roue de salive »). None = inconnu."""
+        return self.mots.get(mot.lower())
 
 
 # ------------------------------------------------------------------ découpage du HTML
@@ -262,8 +260,13 @@ def texte_de(run):
 
 
 def remplacer_mot(texte, mot, fr):
-    nouveau = re.sub(r'(?<![\wÀ-ÿ])' + re.escape(mot) + r'(?![\wÀ-ÿ])', fr, texte)
-    return re.sub(r'\s{2,}', ' ', nouveau) if not fr else nouveau
+    """Remplace le mot entier (un mot collé à un nombre compte : « typ811 », « 2Serie »)."""
+    def rep(m):
+        avant = ' ' if fr and m.start() > 0 and texte[m.start() - 1].isdigit() else ''
+        apres = ' ' if fr and m.end() < len(texte) and texte[m.end()].isdigit() else ''
+        return avant + fr + apres
+    nouveau = re.sub(r'(?<![A-Za-zÀ-ÖØ-öø-ÿ])' + re.escape(mot) + r'(?![A-Za-zÀ-ÖØ-öø-ÿ])', rep, texte)
+    return re.sub(r'[ \t]{2,}', ' ', nouveau) if not fr else nouveau
 
 
 # ------------------------------------------------------------------ correction
@@ -274,6 +277,10 @@ class Correcteur:
 
     def mots(self, texte, handle, phase, peut_retirer):
         """Remplace les mots allemands d'un texte français. Renvoie le texte (inchangé en phase collecte)."""
+        if phase == 'ecrire':
+            for exp, fr in self.t.expressions:
+                if exp in texte:
+                    texte = re.sub(r'(?<![A-Za-zÀ-ÖØ-öø-ÿ])' + re.escape(exp) + r'(?![A-Za-zÀ-ÖØ-öø-ÿ])', fr, texte)
         de, _ = mots_allemands(texte)
         if not de:
             return texte
@@ -517,22 +524,9 @@ def phrases_inconnues(produits, trad):
     return list(dict.fromkeys(phrases)), list(dict.fromkeys(mots))
 
 
-def traduire_auto(trad, phrases, mots):
-    trad.mt(phrases + [m for m in mots if 'mot:' + m not in trad.auto])
-    for m in mots:
-        if 'mot:' + m not in trad.auto:
-            trad.auto['mot:' + m] = trad.auto.get(m, '')
-    # les phrases traduites gardent parfois un mot allemand : on les traduit aussi
-    restes = []
-    for p in phrases:
-        a = trad.auto.get(p, '')
-        if a and statut(a) == 'mixte':
-            restes += [w for w in mots_allemands(a)[0] if w.lower() not in trad.mots and 'mot:' + w not in trad.auto]
-    if restes:
-        restes = list(dict.fromkeys(restes))
-        trad.mt(restes)
-        for m in restes:
-            trad.auto['mot:' + m] = trad.auto.get(m, '')
+def traduire_auto(trad, phrases, mots=()):
+    """Traduction automatique des phrases inconnues (les mots isolés ne passent jamais par la traduction automatique)."""
+    trad.mt(phrases)
     ecrire_json(os.path.join(SORTIE, 'traductions_auto.json'), trad.auto)
 
 
@@ -629,7 +623,7 @@ def main():
           'auto': trad.auto.get(trad.exemple[m][0], ''), 'auto_ok': Traducteur.valide(trad.exemple[m][0], trad.auto.get(trad.exemple[m][0], ''))}
          for m, n in trad.manque.items()], key=lambda x: -x['nb']))
     ecrire_json(os.path.join(SORTIE, 'a_relire_mots.json'), sorted(
-        [{'mot': w, 'nb': n, 'contexte': trad.exemple_mots[w][0], 'fiche': trad.exemple_mots[w][1], 'auto': trad.auto.get('mot:' + w, '')}
+        [{'mot': w, 'nb': n, 'contexte': trad.exemple_mots[w][0], 'fiche': trad.exemple_mots[w][1]}
          for w, n in trad.manque_mots.items()], key=lambda x: -x['nb']))
 
     if MODE != 'corriger':
