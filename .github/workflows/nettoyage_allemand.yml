@@ -1,0 +1,85 @@
+# VERSION 1 du 10/12/2026
+name: Nettoyage de l'allemand sur les fiches
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'rapport = rien n est modifié sur le site ; corriger = traduit et corrige les fiches'
+        type: choice
+        options: [rapport, corriger]
+        default: rapport
+  schedule:
+    - cron: '47 10 * * *'    # garde quotidienne, 6 h 47 en Guadeloupe (après les synchros SIFAM et Larsson)
+
+permissions:
+  contents: write            # pour déposer le rapport et les traductions dans le dossier « allemand »
+
+concurrency:
+  group: nettoyage-allemand
+  cancel-in-progress: false
+
+jobs:
+  nettoyage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Garde quotidienne active ?
+        id: garde
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] && [ ! -f allemand/garde_active ]; then
+            echo "Garde quotidienne pas encore activée : rien à faire."
+            echo "stop=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.garde.outputs.stop != '1'
+        with:
+          python-version: '3.12'
+
+      - name: Modèles en cache (traduction automatique)
+        if: steps.garde.outputs.stop != '1'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface
+            ~/.cache/pip
+          key: modeles-de-fr-v1
+
+      - name: Outils
+        if: steps.garde.outputs.stop != '1'
+        run: |
+          pip install lingua-language-detector==2.2.0 wordfreq==3.1.1
+          pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install transformers==4.46.3 sentencepiece==0.2.0 sacremoses==0.1.1
+
+      - name: Nettoyage
+        if: steps.garde.outputs.stop != '1'
+        env:
+          SHOPIFY_SHOP: ${{ secrets.SHOPIFY_SHOP }}
+          SHOPIFY_CLIENT_ID: ${{ secrets.SHOPIFY_CLIENT_ID }}
+          SHOPIFY_CLIENT_SECRET: ${{ secrets.SHOPIFY_CLIENT_SECRET }}
+          MODE: ${{ github.event.inputs.mode || 'corriger' }}
+        run: PYTHONPATH=. python .github/workflows/nettoyage_allemand.py   # script rangé dans .github/workflows, sync_sifam.py à la racine
+
+      - name: Sauvegarde des textes d'origine
+        if: always() && steps.garde.outputs.stop != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sauvegarde-fiches-avant-correction
+          path: allemand/sauvegarde_*.jsonl.gz
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Déposer le rapport dans le dépôt
+        if: always() && steps.garde.outputs.stop != '1'
+        run: |
+          rm -f allemand/sauvegarde_*.jsonl.gz
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add allemand
+          if git diff --cached --quiet; then echo "Rien de nouveau."; exit 0; fi
+          git commit -m "Nettoyage allemand : rapport du $(date -u +'%d/%m/%Y %H:%M') (${{ github.event.inputs.mode || 'corriger' }})"
+          for i in 1 2 3; do git pull --rebase -q && git push -q && break; sleep 5; done

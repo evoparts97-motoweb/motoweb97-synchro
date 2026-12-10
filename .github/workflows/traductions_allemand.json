@@ -1,0 +1,8 @@
+{
+ "_aide": "Table relue par Claude/Florent. traductions = phrase allemande exacte -> français ; modeles = phrase où les nombres sont remplacés par {0}, {1}… ; a_retirer = lignes à supprimer ; motos = mot allemand dans le tableau des motos -> français ; noms_de_modeles = mots allemands qui sont des noms de modèles (jamais traduits).",
+ "traductions": {},
+ "modeles": {},
+ "a_retirer": [],
+ "motos": {},
+ "noms_de_modeles": []
+}
