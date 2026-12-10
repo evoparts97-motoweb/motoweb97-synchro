@@ -3010,5 +3010,17 @@
   "visc",
   "Öhlins"
  ],
+ "remplacements_exacts": {
+  "Made in China": "Fabriqué en Chine",
+  "Made in EU": "Fabriqué dans l'Union européenne",
+  "Made in France": "Fabriqué en France",
+  "Made in Germany": "Fabriqué en Allemagne",
+  "Made in Italy": "Fabriqué en Italie",
+  "Made in Japan": "Fabriqué au Japon",
+  "Made in Spain": "Fabriqué en Espagne",
+  "Made in Taiwan": "Fabriqué à Taïwan",
+  "Made in UK": "Fabriqué au Royaume-Uni",
+  "Made in USA": "Fabriqué aux États-Unis"
+ },
  "traductions": {}
 }

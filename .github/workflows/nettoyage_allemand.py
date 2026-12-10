@@ -1,4 +1,4 @@
-# VERSION 3 du 10/12/2026 (table relue par Claude : 1998 phrases, 529 mots, expressions, noms protégés)
+# VERSION 4 du 10/12/2026 (table relue par Claude : 2117 phrases, 618 mots, expressions, noms protégés, « Made in … »)
 """Cherche l'allemand sur TOUTES les fiches produits (SIFAM, Larsson, autres) et le remplace par du français.
 
 Champs contrôlés : titre, description (y compris le tableau des motos compatibles), titre et description SEO,
@@ -117,6 +117,7 @@ class Traducteur:
             if set(re.findall(r'\{\d+\}', de)) >= set(re.findall(r'\{\d+\}', fr)):
                 self.modeles[espaces(de)] = fr
         self.retirer = {espaces(x) for x in table.get('a_retirer', [])}
+        self.exacts = {espaces(k): v for k, v in table.get('remplacements_exacts', {}).items()}   # ex. « Made in Japan »
         self.mots = {k.lower(): v for k, v in {**table.get('motos', {}), **table.get('mots', {})}.items()}
         self.expressions = sorted(table.get('expressions', {}).items(), key=lambda kv: -len(kv[0]))   # les plus longues d'abord
         noms = set(table.get('noms', [])) | set(table.get('noms_de_modeles', []))
@@ -353,6 +354,11 @@ class Correcteur:
                 continue
             _, run, compat = s
             txt = texte_de(run)
+            puce, coeur = separer_puce(txt)
+            if not compat and coeur in self.t.exacts:      # ligne courante en anglais (« Made in Japan »…)
+                sortie.append(html.escape(puce + self.t.exacts[coeur], quote=False))
+                change = True
+                continue
             st = statut(txt) if txt else ''
             if not st:
                 sortie.append(''.join(run))
